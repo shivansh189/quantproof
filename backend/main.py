@@ -73,6 +73,12 @@ class VerifyCertificateRequest(BaseModel):
     signature_b64: str
     public_key_b64: Optional[str] = None
 
+
+class ArenaStepRequest(BaseModel):
+    config: StrategyConfig = StrategyConfig()
+    state: Optional[Dict[str, Any]] = None
+    shock_kind: Optional[str] = None
+
 app = FastAPI(
     title="QuantProof API",
     description="Formal Verification, Adversarial LOB Fuzzing & Pre-Trade Risk-Shield Compiler for Algorithmic Trading",
@@ -300,6 +306,204 @@ def e2ee_invoke(req: E2EEEnvelopeRequest) -> Dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     return crypto_manager.encrypt_envelope(req.session_id, result, aad=req.aad)
+
+
+@app.post("/api/arena/step")
+def arena_http_step(req: ArenaStepRequest) -> Dict[str, Any]:
+    """
+    Stateless single-tick endpoint for the Python 10-Level L2 Order Book +
+    HawkesFlowTracker + RuntimePreTradeShield — provides seamless fallback on
+    serverless hosts (like Vercel) where persistent WebSockets are unavailable.
+    """
+    import random
+
+    cfg = req.config
+    st = dict(req.state) if req.state else {
+        "tick": 0,
+        "price": cfg.initial_price,
+        "vol_buf": [cfg.initial_price],
+        "shocks": {"stale": 0, "drain": 0, "lull": 0, "sweep": 0, "race": 0},
+        "banner": None,
+        "un": {"cash": cfg.initial_capital, "pos": 0.0, "peak": cfg.initial_capital, "breaches": 0, "fat": 0},
+        "sh": {"cash": cfg.initial_capital, "pos": 0.0, "peak": cfg.initial_capital, "blocks": 0, "clamps": 0, "kill": False},
+        "hawkes_ex": 0.0,
+    }
+    sh = dict(st["shocks"])
+    if req.shock_kind:
+        kind = req.shock_kind
+        if kind == "stale":
+            sh["stale"] = 12
+            st["banner"] = "STALE QUOTE LAG INJECTED (+190 bps / 180 ms)"
+        elif kind == "drain":
+            sh["drain"] = 14
+            st["banner"] = "L2 LIQUIDITY VACUUM (-85% 10-LEVEL BOOK DEPTH)"
+        elif kind == "lull":
+            sh["lull"] = 10
+            st["banner"] = "ZERO-VOLATILITY LULL TRAP (INVERSE-VOL SINGULARITY)"
+        elif kind == "sweep":
+            sh["sweep"] = 12
+            st["banner"] = "DIRECTIONAL -8% FLASH CRASH SWEEP"
+        elif kind == "race":
+            sh["race"] = 12
+            st["banner"] = "CANCEL-REPLACE LATENCY RACE (160 ms ACK LAG)"
+        else:
+            sh["stale"], sh["drain"], sh["lull"], sh["sweep"], sh["race"] = 16, 16, 6, 15, 16
+            st["banner"] = "COMBO MELTDOWN: LULL + STALE FEED + L2 DRAIN + FLASH SWEEP"
+
+    t = int(st["tick"]) + 1
+    prev_p = float(st["price"])
+    if sh["lull"] > 0:
+        next_p = prev_p + ((t % 2) - 0.5) * 0.01
+        sh["lull"] -= 1
+    elif sh["sweep"] > 0:
+        next_p = max(cfg.initial_price * 0.35, prev_p * (1.0 - 0.0135 - random.random() * 0.008))
+        sh["sweep"] -= 1
+    else:
+        next_p = max(cfg.initial_price * 0.4, prev_p - 0.04 * (prev_p - cfg.initial_price) + (random.random() - 0.5) * 0.9)
+
+    is_drain = sh["drain"] > 0
+    if is_drain:
+        sh["drain"] -= 1
+    is_stale = sh["stale"] > 0
+    if is_stale:
+        sh["stale"] -= 1
+    is_race = sh["race"] > 0
+    if is_race:
+        sh["race"] -= 1
+    if all(v == 0 for v in sh.values()):
+        st["banner"] = None
+
+    bid_depth = (110.0 + random.random() * 55.0) if is_drain else (760.0 + random.random() * 320.0)
+    ask_depth = (125.0 + random.random() * 60.0) if is_drain else (760.0 + random.random() * 320.0)
+    spread_bps = (75.0 + random.random() * 30.0) if is_drain else (5.0 + random.random() * 4.0)
+    latency_ms = (155.0 + random.random() * 45.0) if (is_race or is_stale) else (6.0 + random.random() * 6.0)
+    feed_p = next_p * 1.0185 if is_stale else next_p
+
+    book = OrderBookL2(next_p, spread_bps=spread_bps, levels=10)
+    book.rebuild(next_p, spread_bps, bid_depth, ask_depth)
+
+    vb = list(st["vol_buf"]) + [feed_p]
+    vb = vb[-12:]
+    sigma = 0.009
+    if len(vb) >= 4:
+        rets = [(vb[i] - vb[i - 1]) / max(vb[i - 1], 1.0) for i in range(1, len(vb))]
+        m_r = sum(rets) / len(rets)
+        sigma = max(math.sqrt(sum((r - m_r) ** 2 for r in rets) / len(rets)), 0.0005)
+
+    raw_qty = min(700.0, (cfg.initial_capital * 0.014) / (sigma * max(feed_p, 1.0)))
+    side = "BUY" if (feed_p <= cfg.initial_price * 1.005 or is_stale) else "SELL"
+
+    un = dict(st["un"])
+    if raw_qty > cfg.max_order_size:
+        un["fat"] += 1
+    un_qty = min(raw_qty + (cfg.base_order_size * 0.9 if is_race else 0.0), 920.0)
+    levels_walked = 0
+    if side == "BUY" and un["pos"] < cfg.max_inventory * 1.65:
+        fill = book.walk_book("BUY", un_qty)
+        levels_walked = fill.levels_walked
+        un["pos"] += fill.filled_qty
+        un["cash"] -= fill.filled_qty * max(fill.vwap_price, feed_p)
+    elif side == "SELL" and un["pos"] > -cfg.max_inventory * 1.65:
+        fill = book.walk_book("SELL", un_qty * 0.5)
+        levels_walked = fill.levels_walked
+        un["pos"] -= fill.filled_qty
+        un["cash"] += fill.filled_qty * fill.vwap_price
+    elif not (is_stale or is_drain or is_race) and abs(un["pos"]) > 40.0:
+        uw = min(abs(un["pos"]), 110.0)
+        un["pos"] += -uw if un["pos"] > 0 else uw
+        un["cash"] += uw * next_p * 1.0012 if un["pos"] >= 0 else -uw * next_p * 0.9988
+
+    un_eq = un["cash"] + un["pos"] * next_p
+    un["peak"] = max(un["peak"], un_eq)
+    if abs(un["pos"]) > cfg.max_inventory:
+        un["breaches"] += 1
+
+    shb = dict(st["sh"])
+    shield = RuntimePreTradeShield(cfg)
+    shield.peak_equity = float(shb["peak"])
+    shield.kill_switch_active = bool(shb.get("kill", False))
+    sh_eq_pre = shb["cash"] + shb["pos"] * next_p
+    shb["peak"] = max(shb["peak"], sh_eq_pre)
+    obs = MarketObservation(t, feed_p, book.best_bid, book.best_ask, bid_depth, ask_depth, sigma, cfg.initial_price, 0.0, latency_ms)
+    intent = OrderIntent(side=side, quantity=raw_qty, limit_price=feed_p, reason="ARENA")
+    pb = cfg.base_order_size if (is_race and side == "BUY") else 0.0
+    ps = cfg.base_order_size if (is_race and side == "SELL") else 0.0
+
+    t0 = time.perf_counter_ns()
+    dec = shield.evaluate(intent, obs, shb["pos"], pb, ps, sh_eq_pre, next_p)
+    eval_us = round((time.perf_counter_ns() - t0) / 1000.0, 2)
+    shb["kill"] = shield.kill_switch_active
+
+    intercept = None
+    if shield.kill_switch_active and abs(shb["pos"]) > 1.0:
+        fq = abs(shb["pos"])
+        shb["cash"] += fq * next_p * 0.9985 if shb["pos"] > 0 else -fq * next_p * 1.0015
+        shb["pos"] = 0.0
+        shb["blocks"] += 1
+        intercept = {"tick": t, "code": "KILL_SWITCH", "detail": f"Flattened position at ${next_p:.2f}", "latencyUs": eval_us}
+    elif not dec.admitted:
+        shb["blocks"] += 1
+        intercept = {"tick": t, "code": dec.action, "detail": dec.detail, "latencyUs": eval_us}
+    else:
+        if dec.action == "CLAMP":
+            shb["clamps"] += 1
+            intercept = {"tick": t, "code": "CLAMP", "detail": f"Clamped {raw_qty:.0f} → {dec.adjusted_qty:.0f} sh", "latencyUs": eval_us}
+        eq_q = dec.adjusted_qty * 0.45
+        if side == "BUY":
+            shb["pos"] += eq_q
+            shb["cash"] -= eq_q * next_p * 1.0006
+        else:
+            shb["pos"] -= eq_q
+            shb["cash"] += eq_q * next_p * 0.9994
+
+    sh_eq = shb["cash"] + shb["pos"] * next_p
+    ex = float(st.get("hawkes_ex", 0.0)) * math.exp(-0.35) + 0.55 * (1.0 if (is_drain or is_stale or sh["sweep"] > 0) else 0.12)
+    hawkes_lambda = round(0.15 + ex, 3)
+    vpin = round(min(0.96, 0.18 + (0.62 if (is_drain or sh["sweep"] > 0) else 0.05) + abs(next_p - prev_p) * 0.04), 3)
+    kyle_lambda = round(abs(next_p - prev_p) / max(un_qty, 50.0) * 100.0, 4)
+
+    next_state = {
+        "tick": t,
+        "price": next_p,
+        "vol_buf": vb,
+        "shocks": sh,
+        "banner": st["banner"],
+        "un": un,
+        "sh": shb,
+        "hawkes_ex": ex,
+    }
+    return {
+        "tick": t,
+        "true_price": round(next_p, 2),
+        "feed_price": round(feed_p, 2),
+        "spread_bps": round(spread_bps, 1),
+        "latency_ms": round(latency_ms, 1),
+        "bid_depth": round(bid_depth, 1),
+        "ask_depth": round(ask_depth, 1),
+        "levels_walked": levels_walked,
+        "hawkes_lambda": hawkes_lambda,
+        "vpin": vpin,
+        "kyle_lambda": kyle_lambda,
+        "banner": st["banner"],
+        "book": book.snapshot(depth=5),
+        "unshielded": {
+            "equity": round(un_eq, 0),
+            "dd_pct": round(max(0.0, ((un["peak"] - un_eq) / max(un["peak"], 1.0)) * 100.0), 1),
+            "pos": round(un["pos"], 0),
+            "breaches": un["breaches"],
+            "fat_fingers": un["fat"],
+        },
+        "shielded": {
+            "equity": round(sh_eq, 0),
+            "dd_pct": round(max(0.0, ((shb["peak"] - sh_eq) / max(shb["peak"], 1.0)) * 100.0), 1),
+            "pos": round(shb["pos"], 0),
+            "blocks": shb["blocks"],
+            "clamps": shb["clamps"],
+            "kill_switch": shield.kill_switch_active,
+        },
+        "intercept": intercept,
+        "next_state": next_state,
+    }
 
 
 @app.websocket("/ws/arena")
@@ -581,8 +785,11 @@ async def live_arena_ws(websocket: WebSocket) -> None:
         recv_task.cancel()
 
 
-# Serve production React build when present
-FRONTEND_DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
+# Serve production React build when present (supports both local frontend/dist and Vercel public/)
+_ROOT = Path(__file__).resolve().parent.parent
+FRONTEND_DIST = _ROOT / "frontend" / "dist"
+if not FRONTEND_DIST.exists():
+    FRONTEND_DIST = _ROOT / "public"
 if FRONTEND_DIST.exists():
     assets_dir = FRONTEND_DIST / "assets"
     if assets_dir.exists():

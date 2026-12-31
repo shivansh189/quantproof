@@ -53,7 +53,9 @@ function fmtUsd(v: number): string {
 
 export default function LiveBattleArena({ config }: { config: StrategyConfig }) {
   const wsRef = useRef<WebSocket | null>(null);
-  const [connected, setConnected] = useState<boolean>(false);
+  const httpStateRef = useRef<Record<string, unknown> | null>(null);
+  const pendingShockRef = useRef<string | null>(null);
+  const [transport, setTransport] = useState<"WS" | "HTTP" | "CONNECTING">("CONNECTING");
   const [running, setRunning] = useState<boolean>(true);
   const [tick, setTick] = useState<number>(0);
   const [truePrice, setTruePrice] = useState<number>(config.initial_price);
@@ -90,77 +92,136 @@ export default function LiveBattleArena({ config }: { config: StrategyConfig }) 
     kill_switch: false,
   });
 
+  const applyFrame = (msg: any) => {
+    setTick(msg.tick);
+    setTruePrice(msg.true_price);
+    setFeedPrice(msg.feed_price);
+    setSpreadBps(msg.spread_bps);
+    setLatencyMs(msg.latency_ms);
+    setBidDepth(msg.bid_depth);
+    setLevelsWalked(msg.levels_walked ?? 0);
+    setHawkesLambda(msg.hawkes_lambda ?? 0.15);
+    setVpin(msg.vpin ?? 0);
+    setKyleLambda(msg.kyle_lambda ?? 0);
+    setBanner(msg.banner || null);
+    if (msg.book) {
+      setAsks(msg.book.asks || []);
+      setBids(msg.book.bids || []);
+    }
+    if (msg.unshielded) setUnMetrics(msg.unshielded);
+    if (msg.shielded) setShMetrics(msg.shielded);
+    if (msg.intercept) {
+      setLogs((prev) => [msg.intercept as InterceptEvent, ...prev].slice(0, 16));
+    }
+    setHistory((prev) => [
+      ...prev.slice(-79),
+      {
+        tick: msg.tick,
+        price: msg.true_price,
+        unshielded: msg.unshielded.equity,
+        shielded: msg.shielded.equity,
+      },
+    ]);
+  };
+
   useEffect(() => {
+    let opened = false;
+    let disposed = false;
     const proto = window.location.protocol === "https:" ? "wss" : "ws";
     const url = `${proto}://${window.location.host}/ws/arena`;
     const ws = new WebSocket(url);
     wsRef.current = ws;
 
+    const fallbackTimer = window.setTimeout(() => {
+      if (!opened && !disposed) {
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+        setTransport("HTTP");
+      }
+    }, 1800);
+
     ws.onopen = () => {
-      setConnected(true);
+      opened = true;
+      window.clearTimeout(fallbackTimer);
+      setTransport("WS");
       ws.send(JSON.stringify({ cmd: "config", config }));
     };
 
+    ws.onerror = () => {
+      if (!opened && !disposed) {
+        window.clearTimeout(fallbackTimer);
+        setTransport("HTTP");
+      }
+    };
+
     ws.onclose = () => {
-      setConnected(false);
+      if (!opened && !disposed) {
+        setTransport("HTTP");
+      }
     };
 
     ws.onmessage = (evt) => {
       try {
-        const msg = JSON.parse(evt.data);
-        setTick(msg.tick);
-        setTruePrice(msg.true_price);
-        setFeedPrice(msg.feed_price);
-        setSpreadBps(msg.spread_bps);
-        setLatencyMs(msg.latency_ms);
-        setBidDepth(msg.bid_depth);
-        setLevelsWalked(msg.levels_walked ?? 0);
-        setHawkesLambda(msg.hawkes_lambda ?? 0.15);
-        setVpin(msg.vpin ?? 0);
-        setKyleLambda(msg.kyle_lambda ?? 0);
-        setBanner(msg.banner || null);
-        if (msg.book) {
-          setAsks(msg.book.asks || []);
-          setBids(msg.book.bids || []);
-        }
-        if (msg.unshielded) setUnMetrics(msg.unshielded);
-        if (msg.shielded) setShMetrics(msg.shielded);
-        if (msg.intercept) {
-          setLogs((prev) => [msg.intercept as InterceptEvent, ...prev].slice(0, 16));
-        }
-        setHistory((prev) => [
-          ...prev.slice(-79),
-          {
-            tick: msg.tick,
-            price: msg.true_price,
-            unshielded: msg.unshielded.equity,
-            shielded: msg.shielded.equity,
-          },
-        ]);
+        applyFrame(JSON.parse(evt.data));
       } catch {
         // ignore malformed frames
       }
     };
 
     return () => {
+      disposed = true;
+      window.clearTimeout(fallbackTimer);
       ws.close();
       wsRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Seamless HTTP Polling loop when running on serverless hosts (Vercel) where WS isn't supported
   useEffect(() => {
+    if (transport !== "HTTP" || !running) return;
+    let busy = false;
+    const id = window.setInterval(async () => {
+      if (busy) return;
+      busy = true;
+      try {
+        const shock = pendingShockRef.current;
+        pendingShockRef.current = null;
+        const res = await fetch("/api/arena/step", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ config, state: httpStateRef.current, shock_kind: shock }),
+        });
+        if (res.ok) {
+          const msg = await res.json();
+          httpStateRef.current = msg.next_state || null;
+          applyFrame(msg);
+        }
+      } catch {
+        // ignore transient errors
+      } finally {
+        busy = false;
+      }
+    }, 380);
+    return () => window.clearInterval(id);
+  }, [transport, running, config]);
+
+  useEffect(() => {
+    httpStateRef.current = null;
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ cmd: "config", config }));
-      setLogs([]);
-      setHistory([
-        { tick: 0, price: config.initial_price, unshielded: config.initial_capital, shielded: config.initial_capital },
-      ]);
     }
+    setLogs([]);
+    setHistory([
+      { tick: 0, price: config.initial_price, unshielded: config.initial_capital, shielded: config.initial_capital },
+    ]);
   }, [config]);
 
   const sendCmd = (payload: Record<string, unknown>) => {
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+    if (transport === "WS" && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify(payload));
     }
   };
@@ -172,6 +233,8 @@ export default function LiveBattleArena({ config }: { config: StrategyConfig }) 
   };
 
   const resetArena = () => {
+    httpStateRef.current = null;
+    pendingShockRef.current = null;
     sendCmd({ cmd: "reset" });
     setLogs([]);
     setBanner(null);
@@ -182,7 +245,11 @@ export default function LiveBattleArena({ config }: { config: StrategyConfig }) 
 
   const triggerShock = (kind: string) => {
     setRunning(true);
-    sendCmd({ cmd: "shock", kind });
+    if (transport === "HTTP") {
+      pendingShockRef.current = kind;
+    } else {
+      sendCmd({ cmd: "shock", kind });
+    }
   };
 
   return (
@@ -201,13 +268,13 @@ export default function LiveBattleArena({ config }: { config: StrategyConfig }) 
           <div className="flex items-center gap-2">
             <span
               className={`px-2.5 py-1 rounded-md text-[10px] font-mono font-bold flex items-center gap-1.5 border ${
-                connected
+                transport !== "CONNECTING"
                   ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
-                  : "bg-rose-500/15 text-rose-300 border-rose-500/30"
+                  : "bg-amber-500/15 text-amber-300 border-amber-500/30"
               }`}
             >
-              {connected ? <Wifi className="w-3 h-3" /> : <WifiOff className="w-3 h-3" />}
-              {connected ? "WS LIVE" : "DISCONNECTED"}
+              {transport !== "CONNECTING" ? <Wifi className="w-3 h-3" /> : <WifiOff className="w-3 h-3" />}
+              {transport === "WS" ? "WS LIVE" : transport === "HTTP" ? "CLOUD LIVE" : "CONNECTING"}
             </span>
             <button
               onClick={toggleRun}

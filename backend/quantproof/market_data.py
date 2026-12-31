@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import io
 import math
+import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
@@ -10,7 +11,12 @@ import numpy as np
 from .lob_engine import MarketTape, simulate_tape
 from .models import StrategyConfig
 
-DATA_DIR = Path(__file__).resolve().parent.parent.parent / "data"
+REPO_DATA_DIR = Path(__file__).resolve().parent.parent.parent / "data"
+DATA_DIR = (
+    Path("/tmp/quantproof_data/csv")
+    if (os.environ.get("VERCEL") or os.environ.get("AWS_LAMBDA_FUNCTION_NAME")) and not (REPO_DATA_DIR / "nifty50_covid_crash_2020.csv").exists()
+    else REPO_DATA_DIR
+)
 
 
 def ensure_sample_csv_datasets() -> List[Dict[str, str]]:

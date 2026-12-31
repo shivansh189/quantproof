@@ -16,10 +16,17 @@ from cryptography.hazmat.primitives.asymmetric import ec, ed25519
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-DATA_DIR = Path(__file__).resolve().parent.parent.parent / "data"
+DATA_DIR = (
+    Path("/tmp/quantproof_data")
+    if os.environ.get("VERCEL") or os.environ.get("AWS_LAMBDA_FUNCTION_NAME")
+    else Path(__file__).resolve().parent.parent.parent / "data"
+)
 VAULT_KEY_PATH = DATA_DIR / ".vault_master.key"
 ED25519_KEY_PATH = DATA_DIR / ".signing_ed25519.key"
 HKDF_INFO = b"quantproof-e2ee-v1"
+# Deterministic fallback ticket key for stateless multi-container serverless deployments
+_DEFAULT_TICKET_SEED = os.environ.get("QUANTPROOF_TICKET_SECRET", "quantproof-stateless-e2ee-ticket-v2")
+_TICKET_KEY = hashlib.sha256(_DEFAULT_TICKET_SEED.encode("utf-8")).digest()
 
 
 def _b64e(b: bytes) -> str:
@@ -28,6 +35,31 @@ def _b64e(b: bytes) -> str:
 
 def _b64d(s: str) -> bytes:
     return base64.b64decode(s.encode("ascii"))
+
+
+def _seal_session_ticket(aes_key: bytes, fingerprint: str) -> str:
+    """Seal ephemeral ECDH-derived AES key into a stateless AES-256-GCM session ticket (TLS 1.3 style)."""
+    iv = os.urandom(12)
+    payload = json.dumps({"k": _b64e(aes_key), "fp": fingerprint, "ts": int(time.time())}).encode("utf-8")
+    ct = AESGCM(_TICKET_KEY).encrypt(iv, payload, b"qp-ticket-v2")
+    return "e2ee_" + base64.urlsafe_b64encode(iv + ct).decode("ascii")
+
+
+def _unseal_session_ticket(session_id: str) -> Optional[Tuple[bytes, str]]:
+    if not session_id.startswith("e2ee_"):
+        return None
+    try:
+        raw = base64.urlsafe_b64decode(session_id[5:].encode("ascii"))
+        if len(raw) < 28:
+            return None
+        iv, ct = raw[:12], raw[12:]
+        pt = AESGCM(_TICKET_KEY).decrypt(iv, ct, b"qp-ticket-v2")
+        obj = json.loads(pt.decode("utf-8"))
+        if time.time() - float(obj.get("ts", 0)) > 14400:
+            return None
+        return _b64d(obj["k"]), str(obj["fp"])
+    except Exception:
+        return None
 
 
 @dataclass
@@ -126,8 +158,8 @@ class QuantProofCryptoManager:
             info=HKDF_INFO,
         ).derive(shared_secret)
 
-        session_id = f"e2ee_{secrets.token_hex(10)}"
         fingerprint = hashlib.sha256(client_raw + server_pub_raw + salt).hexdigest()[:16].upper()
+        session_id = _seal_session_ticket(aes_key, fingerprint)
         self._sessions[session_id] = E2EESession(
             session_id=session_id,
             aes_key=aes_key,
@@ -146,17 +178,24 @@ class QuantProofCryptoManager:
             "ed25519_public_key_pem": self.ed25519_public_key_pem,
         }
 
-    def decrypt_envelope(self, session_id: str, iv_b64: str, ciphertext_b64: str, aad: str = "") -> Dict[str, Any]:
+    def _resolve_session(self, session_id: str) -> Tuple[bytes, str]:
         sess = self._sessions.get(session_id)
-        if sess is None:
-            raise ValueError("E2EE session expired or unknown; please re-handshake.")
+        if sess is not None:
+            sess.messages_encrypted += 1
+            return sess.aes_key, sess.fingerprint
+        unsealed = _unseal_session_ticket(session_id)
+        if unsealed is not None:
+            return unsealed
+        raise ValueError("E2EE session expired or unknown; please re-handshake.")
+
+    def decrypt_envelope(self, session_id: str, iv_b64: str, ciphertext_b64: str, aad: str = "") -> Dict[str, Any]:
+        aes_key, _ = self._resolve_session(session_id)
         try:
             iv = _b64d(iv_b64)
             ct = _b64d(ciphertext_b64)
             if len(iv) != 12:
                 raise ValueError("AES-GCM IV must be exactly 12 bytes (96 bits).")
-            plaintext = AESGCM(sess.aes_key).decrypt(iv, ct, aad.encode("utf-8") if aad else None)
-            sess.messages_encrypted += 1
+            plaintext = AESGCM(aes_key).decrypt(iv, ct, aad.encode("utf-8") if aad else None)
             return json.loads(plaintext.decode("utf-8"))
         except InvalidTag as exc:
             raise ValueError("AES-256-GCM authentication tag verification failed (tampered ciphertext).") from exc
@@ -164,13 +203,10 @@ class QuantProofCryptoManager:
             raise ValueError(f"Failed to decrypt E2EE envelope: {exc}") from exc
 
     def encrypt_envelope(self, session_id: str, payload: Dict[str, Any], aad: str = "") -> Dict[str, Any]:
-        sess = self._sessions.get(session_id)
-        if sess is None:
-            raise ValueError("E2EE session expired or unknown.")
+        aes_key, fingerprint = self._resolve_session(session_id)
         iv = os.urandom(12)
         raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        ct = AESGCM(sess.aes_key).encrypt(iv, raw, aad.encode("utf-8") if aad else None)
-        sess.messages_encrypted += 1
+        ct = AESGCM(aes_key).encrypt(iv, raw, aad.encode("utf-8") if aad else None)
         return {
             "session_id": session_id,
             "cipher": "AES-256-GCM",
@@ -179,7 +215,7 @@ class QuantProofCryptoManager:
             "aad": aad,
             "plaintext_bytes": len(raw),
             "ciphertext_bytes": len(ct),
-            "session_fingerprint": sess.fingerprint,
+            "session_fingerprint": fingerprint,
         }
 
     # --- 2. Vault Encryption-at-Rest (AES-256-GCM) ---

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -8,7 +9,11 @@ from typing import Any, Dict, List, Optional
 
 from .crypto_e2ee import crypto_manager
 
-DB_PATH = Path(__file__).resolve().parent.parent.parent / "data" / "quantproof_vault.db"
+DB_PATH = (
+    Path("/tmp/quantproof_data/quantproof_vault.db")
+    if os.environ.get("VERCEL") or os.environ.get("AWS_LAMBDA_FUNCTION_NAME")
+    else Path(__file__).resolve().parent.parent.parent / "data" / "quantproof_vault.db"
+)
 
 
 def _connect() -> sqlite3.Connection:

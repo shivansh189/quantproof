@@ -5,6 +5,7 @@
 **End-to-End Encrypted Formal Verification (Z3 SMT), Adversarial 10-Level LOB Fuzzing, Frontier Quantum/Quant Research Lab & Microsecond Pre-Trade Risk-Shield Compiler**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-10B981.svg?style=flat-square)](./LICENSE)
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-quantproof--gold.vercel.app-10B981.svg?style=flat-square&logo=vercel)](https://quantproof-gold.vercel.app)
 [![Release](https://img.shields.io/github/v/release/shivansh189/quantproof?style=flat-square&color=06B6D4)](https://github.com/shivansh189/quantproof/releases)
 [![CI](https://img.shields.io/github/actions/workflow/status/shivansh189/quantproof/ci.yml?branch=main&style=flat-square&label=CI%20%2B%20Z3%20Proofs)](https://github.com/shivansh189/quantproof/actions)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3B82F6.svg?style=flat-square)](https://www.python.org/)

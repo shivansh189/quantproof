@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: quantproof
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: QUANTPROOF_TICKET_SECRET
+        generateValue: true

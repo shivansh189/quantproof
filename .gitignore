@@ -1,4 +1,5 @@
 .venv/
+.vercel/
 __pycache__/
 *.pyc
 .pytest_cache/
@@ -8,8 +9,11 @@ dist/
 release_artifacts/
 frontend/node_modules/
 frontend/dist/
+public/
 data/.vault_master.key
 data/.signing_ed25519.key
 data/quantproof_vault.db
 .DS_Store
 Thumbs.db
+
+.vercel

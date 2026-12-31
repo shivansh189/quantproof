@@ -1,0 +1,34 @@
+name: Build & Publish QuantProof Release Packages
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-release-packages:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install build & runtime dependencies
+        run: |
+          pip install --upgrade pip build wheel
+          pip install -r requirements.txt
+      - name: Run Verification Gate
+        run: python -m pytest -v
+      - name: Build Python Wheel & Source Distribution
+        run: python -m build --outdir release-assets
+      - name: Generate Pre-Compiled Shield SDK Bundle
+        run: |
+          python quantproof_cli.py audit --strategy avellaneda_stoikov --verify-shield --export-dir shield-sdk
+          python -c "import shutil; shutil.make_archive('release-assets/quantproof-shield-sdk', 'zip', 'shield-sdk')"
+      - name: Attach Packages to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*

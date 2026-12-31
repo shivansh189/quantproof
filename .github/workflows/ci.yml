@@ -1,0 +1,38 @@
+name: QuantProof CI — Formal Verification, E2EE & UI Build
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  backend-and-e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+      - name: Build Frontend & Type-Check
+        working-directory: frontend
+        run: |
+          npm ci || npm install
+          npx tsc --noEmit
+          npm run build
+      - name: Run Unit, Z3 Formal Proof, Crypto & Walkthrough Tests
+        run: python -m pytest -v
+      - name: Run 9-Stage Live E2EE & WebSocket End-to-End Journey
+        run: python tests/e2e_live_journey.py
+      - name: Run QuantProof DevSecOps CLI Verification Gate
+        run: python quantproof_cli.py audit --strategy avellaneda_stoikov --verify-shield --export-dir ./ci-artifacts
+      - name: Upload Verification & Compliance Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: quantproof-ci-artifacts
+          path: ./ci-artifacts/

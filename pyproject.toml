@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "quantproof"
+version = "2.0.0"
+description = "End-to-End Encrypted Formal Verification (Z3 SMT), Adversarial 10-Level LOB Fuzzing, Quantum IQAE Risk & Pre-Trade Risk-Shield Compiler for Algorithmic Trading"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+authors = [
+  { name = "QuantProof Team" }
+]
+keywords = [
+  "quantitative-finance",
+  "formal-verification",
+  "z3-smt",
+  "limit-order-book",
+  "adversarial-testing",
+  "quantum-finance",
+  "iqae",
+  "topological-data-analysis",
+  "conformal-prediction",
+  "e2ee",
+]
+dependencies = [
+  "z3-solver>=4.13.0",
+  "fastapi>=0.115.0",
+  "uvicorn>=0.32.0",
+  "websockets>=13.0",
+  "cryptography>=43.0.0",
+  "numpy>=2.0.0",
+  "pydantic>=2.9.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0.0"]
+
+[project.scripts]
+quantproof = "quantproof_cli:main"
+
+[tool.setuptools.packages.find]
+include = ["backend*"]
+
+[tool.setuptools]
+py-modules = ["quantproof_cli"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

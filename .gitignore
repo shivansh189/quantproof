@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+build/
+dist/
+*.egg-info/
+release_artifacts/
+frontend/node_modules/
+frontend/dist/
+data/.vault_master.key
+data/.signing_ed25519.key
+data/quantproof_vault.db
+.DS_Store
+Thumbs.db
